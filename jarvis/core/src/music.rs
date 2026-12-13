@@ -1448,6 +1448,31 @@ fn classify_target(target: &str, shuffle: bool) -> Option<PlayIntent> {
     None
 }
 
+/// В режиме без Алисы общая просьба запускает «Мою волну» подключённого сервиса.
+pub(crate) fn default_wave_request(host: &Host, text: &str) -> Option<(&'static str, &'static str)> {
+    let normalized = fastcmd::norm_text(text);
+    let text = fastcmd::strip_lead(&normalized);
+    let text = ["привет ", "здравствуй ", "здравствуйте ", "доброе утро ", "добрый день ", "добрый вечер "]
+        .iter()
+        .find_map(|greeting| text.strip_prefix(greeting))
+        .unwrap_or(&text);
+    let text = text.strip_prefix("пожалуйста ").unwrap_or(text);
+    let text = text.strip_suffix(" пожалуйста").unwrap_or(text);
+    if !matches!(
+        text,
+        "включи музыку" | "включи мне музыку" | "поставь музыку" | "поставь мне музыку"
+            | "запусти музыку" | "давай музыку" | "включи просто музыку" | "просто включи музыку"
+    ) || host.music_provider("yandex-music").is_none() {
+        return None;
+    }
+    let settings = host.settings("yandex-music");
+    let token = settings.get("token").and_then(Value::as_str)?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(("yandex-music", "моя волна"))
+}
+
 pub fn parse_play_intent(text: &str) -> Option<PlayIntent> {
     if wants_keep_talking(text) {
         return None;
@@ -3129,7 +3154,43 @@ mod tests {
         assert_eq!(music.resolve_provider(&host, None).unwrap().id, "yandex-music");
         assert_eq!(music.resolve_provider(&host, Some("youtube")).unwrap().id, "youtube");
         assert_eq!(music.resolve_provider(&host, Some("яндекс")).unwrap().id, "yandex-music");
+        assert_eq!(default_wave_request(&host, "Включи музыку"), None);
 
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plain_music_request_starts_yandex_wave() {
+        let dir = std::env::temp_dir().join(format!("jarvis-wave-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/yandex-music");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            r#"{"id":"yandex-music","name":"Яндекс Музыка","version":"0.1.0","kind":"lua","category":"media","main":"main.lua","provides":["music"],"settings":[{"key":"token","type":"password","label":"Токен"}]}"#,
+        ).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"
+            return { music = function(request)
+                if request.op ~= "play" then return {} end
+                assert(request.args.query == "моя волна")
+                return { title = "Тестовый трек" }
+            end }
+        "#).unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{"yandex-music":{"enabled":true,"settings":{"token":"fixture"}}}"#,
+        ).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        for text in ["Включи музыку", "Алиса, привет. Включи музыку, пожалуйста"] {
+            assert_eq!(default_wave_request(&host, text), Some(("yandex-music", "моя волна")));
+        }
+        for text in ["Включи музыку на YouTube", "Включи песню «Музыка»", "Включи музыку и расскажи сказку", "Не включай музыку"] {
+            assert_eq!(default_wave_request(&host, text), None, "{text}");
+        }
+        let (source, query) = default_wave_request(&host, "Включи музыку").unwrap();
+        let answer = Music::default().play_with_source(&host, query, Some(source), false).await;
+        assert_eq!(played_music_title("play_music", &answer).as_deref(), Some("Тестовый трек"));
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -3820,6 +3820,19 @@ impl Engine {
             note("будильник", &answer);
             return HandleResult::DoneSay(answer);
         }
+        if self.store.with(|s| s.standalone_no_alice)
+            && !(self.alarm_blocks_voice() && self.is_alarm_streaming())
+            && let Some((source, query)) = crate::music::default_wave_request(&self.host, &cmd)
+        {
+            quiet();
+            let answer = self.rt.block_on(self.music.play_with_source(&self.host, query, Some(source), false));
+            note("музыка", &answer);
+            return if crate::music::played_music_title("play_music", &answer).is_some() {
+                HandleResult::Done
+            } else {
+                HandleResult::DoneSay(answer)
+            };
+        }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
                 && self.host.has_music_provider())

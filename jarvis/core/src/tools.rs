@@ -834,15 +834,22 @@ impl Tools {
             && let Some(m) = &self.music
         {
             let q = field("query");
-            if q.is_empty() {
-                return "Не понял, что включить.".into();
-            }
             let user_text = self
                 .session_ctx
                 .lock()
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            let queued = a.get("queue").and_then(Value::as_bool) == Some(true);
+            if !queued && self.store.with(|s| s.standalone_no_alice)
+                && let Some((source, query)) = user_text.as_deref()
+                    .and_then(|text| crate::music::default_wave_request(&self.host, text))
+            {
+                return m(query.into(), Some(source.into())).await;
+            }
+            if q.is_empty() {
+                return "Не понял, что включить.".into();
+            }
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
             if normalized != q
                 && let Some(u) = user_text.as_deref()
@@ -854,7 +861,7 @@ impl Tools {
             }
             let src = field("source");
             let source = (!src.is_empty()).then_some(src);
-            if a.get("queue").and_then(Value::as_bool) == Some(true)
+            if queued
                 && let Some(mq) = &self.music_queue
             {
                 return mq(normalized, source).await;
