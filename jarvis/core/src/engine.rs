@@ -3809,7 +3809,7 @@ impl Engine {
             note("профиль", &answer);
             return HandleResult::DoneSay(answer);
         }
-        if let Some(answer) = crate::tools::max_flash_command(&self.host, &cmd) {
+        if let Some(answer) = crate::tools::max_lighting_command(&self.host, &cmd) {
             quiet();
             note("подсветка", &answer);
             return HandleResult::DoneSay(answer);

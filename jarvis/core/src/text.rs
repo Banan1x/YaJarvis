@@ -61,7 +61,7 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
-            if let Some(answer) = crate::tools::max_flash_command(&self.host, command) {
+            if let Some(answer) = crate::tools::max_lighting_command(&self.host, command) {
                 return Ok(answer);
             }
             if crate::music::is_set_current_track_as_alarm(command) {

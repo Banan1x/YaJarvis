@@ -80,6 +80,7 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<ChatGptSession>>>> = LazyLo
 
 pub struct ChatGptSession {
     id: String,
+    host: Arc<Host>,
     dialog: Dialog,
     journal: Arc<Journal>,
     memory: Option<Arc<crate::memory::Memory>>,
@@ -121,6 +122,7 @@ impl ChatGptSession {
         let (stx, srx) = sync_channel(1);
         let s = Arc::new(ChatGptSession {
             id: new_id(),
+            host: o.host.clone(),
             dialog: Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL),
             journal: o.journal,
             memory: o.memory,
@@ -559,6 +561,15 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let id = params.get("id").or(params.get("ID")).and_then(Value::as_str).unwrap_or("");
     let task = params.get("task").or(params.get("Task")).and_then(Value::as_str).unwrap_or("");
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
+    if s.max_face && !s.dialog.stop_requested() {
+        let turn = s.dialog.user_turn_snapshot();
+        if turn.user_finalized
+            && let Some(answer) = crate::tools::max_lighting_command(&s.host, &turn.text)
+        {
+            s.dialog.annotate("подсветка", &answer);
+            return Ok(Value::String(answer));
+        }
+    }
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let (expression, task) = if s.max_face {
         Expression::from_delegation(task)
