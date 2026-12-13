@@ -3,6 +3,7 @@
 
 use crate::{
     journal::Journal,
+    max_expression::{Expression, ExpressionStream},
     plugins::{BoxFut, Host, Runtime},
     session::{Dialog, Session, queue_mic, take_mic},
     settings::{BACKEND_MODELS, Profile},
@@ -336,47 +337,72 @@ struct TurnTiming {
     user_at: Option<Instant>,
     bot_at: Option<Instant>,
     voice_logged: bool,
-    expression: FaceExpression,
-    expression_text: String,
+    expression: Expression,
+    expression_stream: ExpressionStream,
+    expression_explicit: bool,
+    expression_turn: i64,
+    request_expression: Option<Expression>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum FaceExpression {
-    #[default]
-    Neutral,
-    Joy,
-    Surprise,
-    Empathy,
-}
-
-impl FaceExpression {
-    fn from_reply(text: &str) -> Self {
-        let text = text.to_lowercase().replace('ё', "е");
-        for (cues, expression) in [
-            (&["мне жаль", "сочувствую", "понимаю, как тяжело", "понимаю, как тебе тяжело"][..], Self::Empathy),
-            (&["ничего себе", "вот это да", "не ожидал", "удивительно"][..], Self::Surprise),
-            (&["поздравляю", "отличная новость", "здорово!", "ура!", "рад за тебя", "рада за тебя"][..], Self::Joy),
-        ] {
-            if cues.iter().any(|cue| text.contains(cue)) {
-                return expression;
-            }
+impl TurnTiming {
+    fn show_expression(&mut self, expression: Expression) {
+        if self.expression != expression {
+            self.expression = expression;
+            expression.send();
         }
-        Self::Neutral
     }
 
-    fn from_delegation(task: &str) -> (Self, &str) {
+    fn update_request_expression(&mut self, id: i64, text: &str) {
+        if id == 0 {
+            return;
+        }
+        if self.expression_turn != id {
+            self.expression_turn = id;
+            self.expression_stream = ExpressionStream::default();
+            self.expression_explicit = false;
+            self.request_expression = None;
+            self.expression = Expression::Neutral;
+            Expression::Neutral.send();
+        }
+        if self.request_expression.is_none() && !self.expression_explicit {
+            let expression = Expression::from_request(text);
+            if expression != Expression::Neutral {
+                self.request_expression = Some(expression);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_request_sets_expression_and_next_turn_resets_it() {
+    let mut turn = TurnTiming::default();
+    turn.update_request_expression(1, "Расскажи что-нибудь сме");
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(1, "Расскажи что-нибудь смешное про кота");
+    assert_eq!(turn.request_expression, Some(Expression::Joy));
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(2, "Расскажи, как устроен Bluetooth");
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(2, "Расскажи какую-нибудь грустную историю");
+    assert_eq!(turn.request_expression, Some(Expression::Empathy));
+}
+
+impl Expression {
+    fn from_delegation(task: &str) -> (Option<Self>, &str) {
         let task = task.trim_start();
         for (prefix, expression) in [
             ("[[emotion:joy]]", Self::Joy),
             ("[[emotion:surprise]]", Self::Surprise),
             ("[[emotion:empathy]]", Self::Empathy),
+            ("[[emotion:anger]]", Self::Anger),
             ("[[emotion:neutral]]", Self::Neutral),
         ] {
             if let Some(task) = task.strip_prefix(prefix) {
-                return (expression, task.trim_start());
+                return (Some(expression), task.trim_start());
             }
         }
-        (Self::Neutral, task)
+        (None, task)
     }
 
     #[cfg(target_os = "linux")]
@@ -394,8 +420,11 @@ impl FaceExpression {
             Self::Joy => 17,
             Self::Surprise => 18,
             Self::Empathy => 19,
+            Self::Anger => 20,
         };
-        let _ = socket.send_to_addr(&[code], &destination);
+        if socket.send_to_addr(&[code], &destination).is_ok() && self != Self::Neutral {
+            log::info!("Макс: мимика {self:?}");
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -414,26 +443,38 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => s.dialog.heard_input(Instant::now()),
-        "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
-            *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
-            if s.max_face {
-                FaceExpression::Neutral.send();
+        "user" => {
+            if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) {
+                let mut turn = s.turn.lock().unwrap();
+                turn.user_at = Some(Instant::now());
+                turn.bot_at = None;
+                turn.voice_logged = false;
+                drop(turn);
+                s.dialog.on_user_final(text);
+            } else {
+                s.dialog.on_user(text);
             }
-            s.dialog.on_user_final(text)
+            if s.max_face {
+                let (turn_id, text, _) = s.dialog.utterance();
+                s.turn.lock().unwrap().update_request_expression(turn_id, &text);
+            }
         }
-        "user" => s.dialog.on_user(text),
         "bot" => {
             {
                 let mut turn = s.turn.lock().unwrap();
                 if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
                     turn.bot_at = Some(Instant::now());
                 }
-                if s.max_face && turn.expression == FaceExpression::Neutral && turn.expression_text.len() < 768 {
-                    turn.expression_text.extend(text.chars().take(128));
-                    let expression = FaceExpression::from_reply(&turn.expression_text);
-                    if expression != FaceExpression::Neutral {
-                        turn.expression = expression;
-                        expression.send();
+                if s.max_face {
+                    let hint = turn.request_expression.unwrap_or_default();
+                    let observed = turn.expression_stream.observe(text, hint);
+                    let expression = if turn.expression_explicit && observed != Expression::Neutral {
+                        hint
+                    } else {
+                        observed
+                    };
+                    if expression != Expression::Neutral {
+                        turn.show_expression(expression);
                     }
                 }
             }
@@ -520,13 +561,14 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let (expression, task) = if s.max_face {
-        FaceExpression::from_delegation(task)
+        Expression::from_delegation(task)
     } else {
-        (FaceExpression::Neutral, task)
+        (None, task)
     };
-    if expression != FaceExpression::Neutral {
-        s.turn.lock().unwrap().expression = expression;
-        expression.send();
+    if let Some(expression) = expression {
+        let mut turn = s.turn.lock().unwrap();
+        turn.expression_explicit = true;
+        turn.request_expression = Some(expression);
     }
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;

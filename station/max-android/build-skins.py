@@ -15,7 +15,7 @@ def blend(value, low=0, high=255):
     return max(low, min(high, int(value)))
 
 
-def face(style, mood, mouth, *, live=False):
+def face(style, mood, mouth, *, live=False, opening=1):
     pixels = [0] * (WIDTH * HEIGHT)
 
     def led(x, y, value, *, replace=False):
@@ -45,15 +45,8 @@ def face(style, mood, mouth, *, live=False):
         cy = 6.25 if style != "Niko" else 6.5
         if style == "Aura":
             cy = 6.4
-        if mood in {"blink", "joy", "empathy"}:
-            y = int(cy)
-            if mood == "blink":
-                pattern(cx - 3, y, [":+###+:"])
-            elif mood == "joy":
-                pattern(cx - 3, y - 2, ["..+@+..", ".#...#.", "+.....+"])
-            else:
-                tilt = ["....+#.", ".+##+..", "+......"]
-                pattern(cx - 3, y - 1, tilt if n == 0 else [s[::-1] for s in tilt])
+        if mood == "blink" or opening == 0:
+            pattern(cx - 3, int(cy), [".:+#+:."])
             continue
 
         rx, ry = {
@@ -65,11 +58,28 @@ def face(style, mood, mouth, *, live=False):
             ry += 0.65
             if style != "Aura":
                 cy -= 0.5
+        elif mood == "joy":
+            ry *= 0.85
+            cy -= 0.3
+        elif mood == "attentive":
+            ry *= 1.08
+            cy -= 0.3
+        elif mood == "empathy":
+            ry *= 0.76
+            cy += 0.55
+        elif mood == "anger":
+            ry *= 0.65
+            cy += 0.65
+        ry *= opening
         for y in range(1, 12):
             for x in range(cx - 5, cx + 6):
                 u, v = (x - cx) / rx, (y - cy) / ry
                 if style == "Niko":
                     v += (0.32 if n == 0 else -0.32) * u
+                if mood == "empathy":
+                    v += (-0.19 if n == 0 else 0.19) * u
+                elif mood == "anger":
+                    v += (-0.44 if n == 0 else 0.44) * u
                 if style in {"Nova", "Retro"}:
                     d = (abs(u) ** 5 + abs(v) ** 5) ** 0.2
                 else:
@@ -92,7 +102,13 @@ def face(style, mood, mouth, *, live=False):
                         value += 30 * max(v, 0)
                 led(x, y, value * edge, replace=style == "Aura")
         if style not in {"Nova", "Retro"}:
-            pattern(cx - 2, int(cy) - 2, ["@+", "+:"] if style != "Aura" else ["@"])
+            pattern(cx - 2, int(cy) - round(2 * opening), ["@+", "+:"] if style != "Aura" else ["@"])
+        if mood == "empathy":
+            brow = ["...+##", ".++..."]
+            pattern(cx - 3, 1, brow if n == 0 else [row[::-1] for row in brow])
+        elif mood == "anger":
+            brow = ["##+....", ".+##+..", "...+##+"]
+            pattern(cx - 3, 2, brow if n == 0 else [row[::-1] for row in brow])
 
     if style == "Niko":
         pattern(1, 1, ["+:.......", ".+:......"])
@@ -101,7 +117,7 @@ def face(style, mood, mouth, *, live=False):
     if style in {"Mochi", "Lumi", "Niko", "Bubu"}:
         pattern(2, 10, [":+::"])
         pattern(19, 10, ["::+:"])
-    if style == "Orbit":
+    if style == "Orbit" and opening == 1:
         for cx in centers:
             pattern(cx - 1, 5, [".#.", ".+.", ".:."])
 
@@ -125,6 +141,10 @@ def face(style, mood, mouth, *, live=False):
         pattern(9, 12, ["..+##+.", ".+....+"])
     elif mood == "joy":
         pattern(8, 11, ["+#.....#+", ".@+...+@.", "..+@@@+.."])
+    elif mood == "anger":
+        pattern(9, 12, [".+####+", "..+::.."])
+    elif live:
+        pattern(10, 12, [".+##+."])
     elif mouth:
         shapes = [
             [".+###++.", "..:++:.."],
@@ -142,17 +162,21 @@ def face(style, mood, mouth, *, live=False):
 def build_skins(output, encoder):
     themes = {}
 
-    def frame(name, mood="neutral", mouth=0, delay=160):
-        return dict(data=face(name, mood, mouth, live=True), delay=delay)
+    def frame(name, mood="neutral", mouth=0, delay=160, *, opening=1):
+        return dict(data=face(name, mood, mouth, live=True, opening=opening), delay=delay)
 
     for name in STYLES:
         presets = {
-            "listening": [frame(name, delay=106), frame(name, "blink", delay=9), frame(name, delay=45)],
-            "thinking": [frame(name, "empathy", delay=90), frame(name, "blink", delay=9),
-                         frame(name, "empathy", delay=61)],
-            "speaking": [frame(name, delay=160)],
+            "wake": [
+                frame(name, "attentive", delay=21, opening=0),
+                frame(name, "attentive", delay=19, opening=0.5),
+                frame(name, "attentive"),
+            ],
+            "listening": [frame(name, "attentive")],
+            "thinking": [frame(name, "attentive")],
         }
-        for mood, asset in (("neutral", "mouth"), ("joy", "joy"), ("surprise", "surprise"), ("empathy", "empathy")):
+        for mood, asset in (("neutral", "mouth"), ("joy", "joy"), ("surprise", "surprise"),
+                            ("empathy", "empathy"), ("anger", "anger")):
             for mouth in range(4):
                 presets[f"{asset}-{mouth}"] = [frame(name, mood, mouth)]
         themes[name.lower()] = presets

@@ -2312,6 +2312,7 @@ impl Engine {
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
             if crate::hardware::max_assistant_script(&self.data).is_some() {
                 out += rules::MAX_FACE_EXPRESSION_RULES;
+                out += "\nКогда просят настроить подсветку самой колонки, цвет кольца, стробоскоп, танец, лицо или его яркость, создай delegation для max_lighting с точной просьбой. Подтверди изменение после результата.";
             }
         }
         out
@@ -3806,6 +3807,11 @@ impl Engine {
             };
             quiet();
             note("профиль", &answer);
+            return HandleResult::DoneSay(answer);
+        }
+        if let Some(answer) = crate::tools::max_flash_command(&self.host, &cmd) {
+            quiet();
+            note("подсветка", &answer);
             return HandleResult::DoneSay(answer);
         }
         if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {

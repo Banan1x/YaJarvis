@@ -105,8 +105,10 @@ if [ -f "$stage/youtube.bin" ]; then
     cp "$stage/youtube.bin" "$destination/plugin"
     cp "$base/resolv.conf" "$destination/data/resolv.conf"
     chmod 700 "$destination/plugin"
+    printf '%s\n' '{"max-display-preview":{"enabled":true},"youtube":{"enabled":true}}' >"$base/data/plugins.json"
+else
+    printf '%s\n' '{"max-display-preview":{"enabled":true}}' >"$base/data/plugins.json"
 fi
-printf '%s\n' '{"max-display-preview":{"enabled":true},"youtube":{"enabled":true}}' >"$base/data/plugins.json"
 chown -R shell:shell "$base/data" "$base/io" "$base/tmp" "$base/display"
 
 mount -o remount,rw /odm

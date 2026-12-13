@@ -13,11 +13,11 @@ const eyes = [
   "+#@@#+",
   ".+##+.",
 ];
-const blink = ["......", "......", ":####:", ".++++.", "......"];
 const expressions = {
   joy: ["......", "..##..", ".#@@#.", "#@++@#", ".+..+."],
   surprise: [".####.", "#@@@@#", "@@@@@@", "#@@@@#", ".####."],
-  empathy: ["......", "....++", "..+###", ".+#@@+", ".+##+."],
+  empathy: ["....++", "..+###", ".#@..#", "#@...#", ".+##+."],
+  anger:   ["##+...", ".+##+.", "+#@@##", ".###..", "..+..."],
 };
 const mouths = [
   ["+.....+", ".#####.", "..+++.."],
@@ -26,7 +26,7 @@ const mouths = [
   ["..+#+..", ".#:::#.", "+#...#+", ".#:::#.", "..###.."],
 ];
 
-function face({ mouth = 0, eyesClosed = false, look = 0, expression } = {}) {
+function face({ mouth = 0, look = 0, expression, listeningEyes } = {}) {
   const data = new Uint8Array(width * height);
   const paint = (x, y, rows) => {
     for (const [dy, row] of rows.entries()) {
@@ -35,11 +35,18 @@ function face({ mouth = 0, eyesClosed = false, look = 0, expression } = {}) {
       }
     }
   };
-  const leftEye = eyesClosed ? blink : expressions[expression] ?? eyes;
-  const rightEye = expression === "empathy" ? leftEye.map(row => [...row].reverse().join("")) : leftEye;
+  const leftEye = listeningEyes ?? expressions[expression] ?? eyes;
+  const rightEye = expression === "empathy" || expression === "anger"
+    ? leftEye.map(row => [...row].reverse().join("")) : leftEye;
   paint(4 + look, 4, leftEye);
   paint(15 + look, 4, rightEye);
-  paint(9, mouth === 3 ? 10 : 11, mouths[mouth]);
+  if (listeningEyes) {
+    paint(10, 12, [".+##+."]);
+  } else if (expression === "anger" && mouth === 0) {
+    paint(9, 12, [".+####+", "..+::.."]);
+  } else {
+    paint(9, mouth === 3 ? 10 : 11, mouths[mouth]);
+  }
   return data;
 }
 
@@ -47,10 +54,12 @@ function save(name, frames) {
   writeFileSync(join(output, name + ".gif"), encodeGif(frames));
 }
 
-save("listening", [
-  { data: face(), delay: 82 },
-  { data: face({ eyesClosed: true }), delay: 10 },
-  { data: face(), delay: 68 },
+const listening = { data: face({ listeningEyes: eyes }), delay: 160 };
+save("listening", [listening]);
+save("wake", [
+  { data: face({ listeningEyes: ["......", "......", ".+##+.", "......", "......"] }), delay: 21 },
+  { data: face({ listeningEyes: ["......", ".+##+.", "+#@@#+", ".+##+.", "......"] }), delay: 19 },
+  listening,
 ]);
 
 save("thinking", [
@@ -60,7 +69,6 @@ save("thinking", [
   { data: face(), delay: 36 },
 ]);
 
-save("speaking", [{ data: face(), delay: 160 }, { data: face(), delay: 2 }]);
 for (let mouth = 0; mouth < mouths.length; mouth++) {
   save("mouth-" + mouth, [{ data: face({ mouth }), delay: 160 }]);
   for (const expression of Object.keys(expressions)) {

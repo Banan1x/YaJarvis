@@ -17,7 +17,7 @@ const FILES: &[&str] = &[
     "yajarvis-max.rc", "mini1-pcm", "aplay", "amixer", "display.json", "display.lua",
     "maxaudio.apk", "playback.jar", "playback-voice.jar", "max-network", "max-network.jar",
     "start-shell", "indicator", "wake.bin", "oww.bin", "wake_oww.bin",
-    "listening.gif", "thinking.gif", "speaking.gif", "mouth-0.gif", "mouth-1.gif",
+    "wake.gif", "listening.gif", "thinking.gif", "mouth-0.gif", "mouth-1.gif",
     "mouth-2.gif", "mouth-3.gif",
 ];
 const SKINS: &[&str] = &["mochi", "bubu", "niko", "lumi", "nova", "orbit", "retro", "aura"];
@@ -60,14 +60,8 @@ pub(super) async fn inspect(app: &Setup, target: SocketAddrV4) -> Result<Option<
     Ok(describe(&app.shell(target, PROBE).await?, target))
 }
 
-fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<Vec<(String, String)>, String> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    let mut files = Vec::new();
-    let optional = ["youtube.json", "youtube.bin", "max-alisa-spot"];
-    if zip.index_for_name(optional[0]).is_some() != zip.index_for_name(optional[1]).is_some() {
-        return Err("Пакет YouTube неполный".into());
-    }
-    let expressions: Vec<_> = ["joy", "surprise", "empathy"].into_iter()
+fn required_files() -> Vec<String> {
+    let expressions: Vec<_> = ["joy", "surprise", "empathy", "anger"].into_iter()
         .flat_map(|expression| (0..4).map(move |mouth| format!("{expression}-{mouth}.gif")))
         .collect();
     let presets: Vec<_> = FILES.iter().copied().filter(|name| name.ends_with(".gif"))
@@ -75,8 +69,18 @@ fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<Vec<(String, String)>, String> {
     let skins: Vec<_> = SKINS.iter().flat_map(|skin| {
         presets.iter().map(move |preset| format!("skin-{skin}-{preset}"))
     }).collect();
-    for name in FILES.iter().copied().chain(optional)
-        .chain(expressions.iter().chain(&skins).map(String::as_str)) {
+    FILES.iter().map(|name| (*name).to_owned()).chain(expressions).chain(skins).collect()
+}
+
+fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    let optional = ["youtube.json", "youtube.bin", "max-alisa-spot"];
+    if zip.index_for_name(optional[0]).is_some() != zip.index_for_name(optional[1]).is_some() {
+        return Err("Пакет YouTube неполный".into());
+    }
+    let required = required_files();
+    for name in required.iter().map(String::as_str).chain(optional) {
         let entry = match zip.by_name(name) {
             Ok(entry) => entry,
             Err(zip::result::ZipError::FileNotFound) if optional.contains(&name) => continue,
@@ -150,6 +154,21 @@ pub(super) async fn install(app: &Setup, input: Install) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installs_wake_and_anger_for_classic_and_custom_faces() {
+        let target = Scratch::new().unwrap();
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in required_files() {
+            archive.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(b"fixture").unwrap();
+        }
+        let files = unpack(archive.finish().unwrap().into_inner(), &target.0).unwrap();
+        for name in ["wake.gif", "anger-3.gif", "skin-nova-wake.gif", "skin-nova-anger-3.gif"] {
+            assert!(files.iter().any(|(file, _)| file == name), "{name}");
+            assert!(target.0.join(name).is_file());
+        }
+    }
 
     #[test]
     fn confirms_the_android_firmware_and_both_framebuffers() {

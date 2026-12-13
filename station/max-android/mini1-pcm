@@ -4,7 +4,7 @@ set -eu
 rate=$1
 base="$(cd "${0%/*}/.." && pwd)"
 
-if [ "$(cat "/proc/$PPID/comm" 2>/dev/null || true)" != jarvisd ]; then
+if [ "${YAJARVIS_MUSIC:-}" = 1 ] || [ "$(cat "/proc/$PPID/comm" 2>/dev/null || true)" != jarvisd ]; then
     exec "$base/bin/aplay" -q -t raw -f S16_LE -r "$rate" -c 1
 fi
 

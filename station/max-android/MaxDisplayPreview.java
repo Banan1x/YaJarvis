@@ -1,3 +1,5 @@
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -20,17 +22,17 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 
 public final class MaxDisplayPreview {
-    private static final AtomicLong lastDeviceFetch = new AtomicLong();
     private static final AtomicBoolean sending = new AtomicBoolean();
     private static final Map<String, ScreenImage> images = new ConcurrentHashMap<>();
     private static volatile long manualUntil;
     // The presets play for 1600 ms. Renew them early so the firmware keeps the screen.
     private static final long PRESET_RENEW_MS = 1150;
+    private static final long WAKE_INTRO_MS = 450;
     private static final long NATIVE_LEASE_MS = 1750;
+    private static final String FACE_SOCKET = "yajarvis-max-current-face";
 
     private static final class ScreenImage {
         final String path = "/screen-" + UUID.randomUUID().toString() + ".gif";
@@ -100,7 +102,6 @@ public final class MaxDisplayPreview {
             if (image != null && System.currentTimeMillis() < image.expires && isDevice(client)) {
                 respond(output, "200 OK", "image/gif", image.gif);
                 image.downloaded = true;
-                lastDeviceFetch.set(System.currentTimeMillis());
                 return;
             }
             switch (path) {
@@ -109,25 +110,11 @@ public final class MaxDisplayPreview {
                 case "/display.mjs": name = "display.mjs"; type = "text/javascript"; break;
                 case "/gif.mjs": name = "gif.mjs"; type = "text/javascript"; break;
                 case "/presets.mjs": name = "presets.mjs"; type = "text/javascript"; break;
-                case "/frame-test.gif":
-                    name = "frame-test.gif";
-                    type = "image/gif";
-                    if (!new File(directory, name).isFile()) {
-                        respond(output, "404 Not Found", "text/plain", new byte[0]);
-                        return;
-                    }
-                    break;
-                case "/frame-test-status":
-                    respond(output, "200 OK", "text/plain", Long.toString(lastDeviceFetch.get()).getBytes(StandardCharsets.US_ASCII));
-                    return;
                 default:
                     respond(output, "404 Not Found", "text/plain", new byte[0]);
                     return;
             }
             respond(output, "200 OK", type, Files.readAllBytes(new File(directory, name).toPath()));
-            if (path.equals("/frame-test.gif") && isDevice(client)) {
-                lastDeviceFetch.set(System.currentTimeMillis());
-            }
         } catch (IOException ignored) {
             // Closed or incomplete browser requests have no effect on the station.
         }
@@ -232,12 +219,65 @@ public final class MaxDisplayPreview {
         return new File(directory, filename);
     }
 
+    private static byte[] speechSnapshot() throws IOException {
+        byte[] frame = new byte[25 * 16];
+        try (LocalSocket socket = new LocalSocket()) {
+            socket.connect(new LocalSocketAddress(FACE_SOCKET, LocalSocketAddress.Namespace.ABSTRACT));
+            socket.setSoTimeout(150);
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            if (input.readUnsignedByte() == 1) return null;
+            input.readFully(frame);
+        }
+        return encodeSnapshot(frame);
+    }
+
+    static byte[] encodeSnapshot(byte[] frame) throws IOException {
+        if (frame.length != 25 * 16) throw new IOException("Invalid LED frame");
+        ByteArrayOutputStream gif = new ByteArrayOutputStream();
+        gif.write("GIF89a".getBytes(StandardCharsets.US_ASCII));
+        gif.write(new byte[]{25, 0, 16, 0, (byte) 0xf7, 0, 0});
+        for (int gray = 0; gray < 256; gray++) {
+            gif.write(gray);
+            gif.write(gray);
+            gif.write(gray);
+        }
+        gif.write(new byte[]{0x21, (byte) 0xf9, 4, 4, (byte) 160, 0, 0, 0});
+        gif.write(new byte[]{0x2c, 0, 0, 0, 0, 25, 0, 16, 0, 0, 8});
+        ByteArrayOutputStream codes = new ByteArrayOutputStream();
+        int buffer = 0;
+        int bits = 0;
+        // Clear the LZW dictionary halfway through so the code width stays at nine bits.
+        for (int i = 0; i < frame.length + 3; i++) {
+            int code = i == 0 || i == 251 ? 256
+                    : i == frame.length + 2 ? 257 : frame[i - (i < 251 ? 1 : 2)] & 255;
+            buffer |= code << bits;
+            bits += 9;
+            while (bits >= 8) {
+                codes.write(buffer & 255);
+                buffer >>>= 8;
+                bits -= 8;
+            }
+        }
+        if (bits != 0) codes.write(buffer);
+        byte[] packed = codes.toByteArray();
+        for (int offset = 0; offset < packed.length; offset += 255) {
+            int length = Math.min(255, packed.length - offset);
+            gif.write(length);
+            gif.write(packed, offset, length);
+        }
+        gif.write(0);
+        gif.write(0x3b);
+        return gif.toByteArray();
+    }
+
     private static void followDialogue(File directory, String origin) {
         File mailbox = new File(directory.getParentFile(), "data/plugins-data/max-display-preview.json");
         long observed = -1;
         long phaseUntil = 0;
         long renewAt = 0;
         long retryAt = 0;
+        long closedMouthUntil = 0;
+        long wakeUntil = 0;
         long request = -1;
         String phase = "";
         boolean enabled = true;
@@ -259,7 +299,19 @@ public final class MaxDisplayPreview {
                     if (message != null && message.optLong("request", -1) != request) {
                         request = message.optLong("request", -1);
                         long timestamp = message.getLong("timestamp");
+                        String previousPhase = phase;
                         phase = message.getString("phase");
+                        String source = message.optString("source");
+                        if (phase.equals("idle") || phase.equals("speaking")) {
+                            wakeUntil = 0;
+                        } else if ((phase.equals("listening") || phase.equals("thinking")) && !"after_reply".equals(source)
+                                && (previousPhase.isEmpty() || previousPhase.equals("idle")
+                                || source.equals("алиса") || source.equals("яндекс") || source.equals("слово"))) {
+                            wakeUntil = now + WAKE_INTRO_MS;
+                        }
+                        closedMouthUntil = previousPhase.equals("speaking")
+                                && (phase.equals("thinking") || (phase.equals("listening")
+                                && "after_reply".equals(message.optString("source")))) ? timestamp + 1500 : 0;
                         long age = now - timestamp;
                         phaseUntil = age >= 0 && age <= 2500 ? timestamp + phaseLifetime(phase) : 0;
                     }
@@ -270,10 +322,30 @@ public final class MaxDisplayPreview {
                     now < manualUntil || !sending.compareAndSet(false, true)) continue;
                 try {
                     File presets = new File(directory.getParentFile(), "presets");
-                    byte[] gif = Files.readAllBytes(dialoguePreset(presets, phase, skin).toPath());
-                    dimPreset(gif, brightness);
+                    File preset = dialoguePreset(presets, phase, skin);
+                    File wake = new File(preset.getParentFile(), "wake.gif");
+                    byte[] gif;
+                    try {
+                        gif = speechSnapshot();
+                        if (gif == null) {
+                            renewAt = now + 250;
+                            continue;
+                        }
+                        if (now < wakeUntil && wake.isFile()) {
+                            gif = Files.readAllBytes(wake.toPath());
+                            dimPreset(gif, brightness);
+                        }
+                    } catch (IOException noLiveFace) {
+                        if (phase.equals("speaking") || now < closedMouthUntil) {
+                            renewAt = now + 120;
+                            continue;
+                        }
+                        gif = Files.readAllBytes((now < wakeUntil && wake.isFile() ? wake : preset).toPath());
+                        dimPreset(gif, brightness);
+                    }
                     ScreenImage image = play(directory, origin, gif);
                     if (claimNativeScreen(directory, image, 450, NATIVE_LEASE_MS, false)) {
+                        wakeUntil = 0;
                         renewAt = now + PRESET_RENEW_MS;
                     } else {
                         retryAt = System.currentTimeMillis() + 5000;

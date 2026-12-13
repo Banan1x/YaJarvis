@@ -15,6 +15,97 @@ fn def(name: &str) -> Value {
     DEFS.get(name).cloned().unwrap_or(Value::Null)
 }
 
+const MAX_DISPLAY: &str = "max-display-preview";
+
+fn max_controls(host: &Host) -> bool {
+    crate::music::max_playback_policy(host)
+        && host.running_ids().iter().any(|id| id == MAX_DISPLAY)
+}
+
+pub(crate) fn max_flash_command(host: &Host, text: &str) -> Option<String> {
+    let normalized = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let command = normalized.strip_suffix(" пожалуйста").unwrap_or(&normalized);
+    let (verb, target) = command.split_once(' ')?;
+    if !matches!(target, "стробоскоп" | "стробоскопы" | "стробоскоп на кольце" |
+        "стробоскопы на кольце" | "белые вспышки на кольце") {
+        return None;
+    }
+    let enable = match verb {
+        "включи" | "включите" => true,
+        "выключи" | "отключи" | "выключите" | "отключите" => false,
+        _ => return None,
+    };
+    if !max_controls(host) {
+        return None;
+    }
+    if !host.settings(MAX_DISPLAY).contains_key("music_flash") {
+        return Some("Обнови модуль индикации Макса.".into());
+    }
+    let mut changes = serde_json::Map::from_iter([("music_flash".into(), Value::Bool(enable))]);
+    if enable {
+        changes.insert("music_ring".into(), Value::Bool(true));
+    }
+    Some(match host.set_settings(MAX_DISPLAY, &changes) {
+        Ok(()) if enable => "Белые вспышки под музыку включены.".into(),
+        Ok(()) => "Белые вспышки под музыку выключены.".into(),
+        Err(error) => format!("Не удалось изменить индикацию. {error}"),
+    })
+}
+
+fn lighting_changes(args: &Value) -> Option<serde_json::Map<String, Value>> {
+    let mut changes = serde_json::Map::new();
+    for item in args.get("changes")?.as_array()? {
+        let key = item.get("key")?.as_str()?;
+        let raw = item.get("value")?.as_str()?.trim();
+        let value = match key {
+            "music_ring" | "music_flash" | "music_dance" | "screen" | "ring" =>
+                Value::Bool(raw.parse().ok()?),
+            "music_brightness" | "brightness" => {
+                let level = raw.parse::<u8>().ok()?;
+                if !(10..=100).contains(&level) { return None; }
+                Value::from(level)
+            }
+            "music_color" | "music_pattern" | "skin" => {
+                let manifest = DISPLAY_SETTINGS["settings"].as_array()?;
+                let options = manifest.iter().find(|field| field["key"] == key)?["options"].as_array()?;
+                options.iter().find(|option| option.as_str().is_some_and(|s| fastcmd::norm_text(s) == fastcmd::norm_text(raw)))?.clone()
+            }
+            _ => return None,
+        };
+        if changes.insert(key.to_owned(), value).is_some() { return None; }
+    }
+    Some(changes)
+}
+
+static DISPLAY_SETTINGS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../station/max-android/display.json")).unwrap()
+});
+
+fn max_lighting(host: &Host, args: &Value) -> String {
+    if !max_controls(host) {
+        return "Индикация Макса недоступна.".into();
+    }
+    let Some(change) = lighting_changes(args) else { return "Уточни настройки подсветки.".into() };
+    let current = host.settings(MAX_DISPLAY);
+    if change.keys().any(|key| !current.contains_key(key)) {
+        return "Обнови модуль индикации Макса.".into();
+    }
+    if !change.is_empty() && let Err(error) = host.set_settings(MAX_DISPLAY, &change) {
+        return format!("Не удалось изменить индикацию. {error}");
+    }
+    let mut settings = host.settings(MAX_DISPLAY);
+    settings.retain(|key, _| DISPLAY_SETTINGS["settings"].as_array().unwrap().iter().any(|s| s["key"] == key.as_str()));
+    Value::Object(settings).to_string()
+}
+
+#[test]
+fn lighting_edits_are_partial_and_validated_as_a_group() {
+    let mut args = json!({"changes":[{"key":"music_color","value":"фиолетовый"},{"key":"music_brightness","value":"45"}]});
+    assert_eq!(Value::Object(lighting_changes(&args).unwrap()), json!({"music_color":"Фиолетовый","music_brightness":45}));
+    args["changes"][1]["value"] = json!("120");
+    assert!(lighting_changes(&args).is_none());
+}
+
 pub type MusicPlayFn = Arc<dyn Fn(String, Option<String>) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFn = Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+Send+Sync>;
@@ -678,6 +769,9 @@ impl Tools {
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
+        if max_controls(&self.host) {
+            defs.push(def("max_lighting"));
+        }
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
         if ha {
@@ -805,6 +899,9 @@ impl Tools {
 
     pub async fn call(&self, name: &str, args: &str) -> String {
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if name == "max_lighting" {
+            return max_lighting(&self.host, &a);
+        }
         if name == "set_speaker_volume" {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
@@ -842,6 +939,9 @@ impl Tools {
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            if user_text.as_deref().is_some_and(crate::music::is_spoken_story_request) {
+                return "Пользователь просит рассказать историю голосом. Ответь сам.".into();
+            }
             let src = field("source");
             let queued = a.get("queue").and_then(Value::as_bool) == Some(true);
             if !queued
@@ -884,6 +984,9 @@ impl Tools {
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            if user_text.as_deref().is_some_and(crate::music::is_spoken_story_request) {
+                return "Пользователь просит рассказать историю голосом. Ответь сам.".into();
+            }
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
             if normalized != c
                 && let Some(u) = user_text.as_deref()
