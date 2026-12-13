@@ -3173,7 +3173,7 @@ mod tests {
             return { music = function(request)
                 if request.op ~= "play" then return {} end
                 assert(request.args.query == "моя волна")
-                return { title = "Тестовый трек" }
+                return { value = { title = "Тестовый трек" } }
             end }
         "#).unwrap();
         std::fs::write(
